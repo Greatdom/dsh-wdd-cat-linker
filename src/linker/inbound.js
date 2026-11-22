@@ -58,7 +58,14 @@ export class Inbound {
   async #run() {
     if (!this.sessionIds.length) return
 
-    const body = await this.bridge.get(API.get(this.sessionIds))
+
+  // 正在等回复的会话先不取：一轮没结束就开下一轮，
+  // 会把 pending 槽位覆盖掉，上一轮的 origin 就丢了
+    const idle = this.sessionIds.filter((id) => !this.cache.peekPending(id))
+    if (!idle.length) return
+
+    const body = await this.bridge.get(API.get(idle))
+
     const messages = Array.isArray(body && body.data && body.data.messages)
       ? body.data.messages
       : []

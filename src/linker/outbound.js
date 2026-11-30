@@ -32,7 +32,7 @@ export class Outbound {
   /** 工具交卷回调函数。 */
   submit(draft) {
     if (!draft || !draft.sessionId) return
-    this.log(`交卷 ${draft.replies.length} 条（会话 …${draft.sessionId.slice(-8)}）`)
+    this.log(`交卷 ${draft.items.length} 项（会话 …${draft.sessionId.slice(-8)}）`)
     this.drafts.set(draft.sessionId, draft)
   }
 
@@ -57,7 +57,7 @@ export class Outbound {
       this.log(`会话 …${sessionId.slice(-8)} 这一轮没正常完成（reason=${reason && reason.kind}），不发`)
       return
     }
-    if (!draft || !draft.replies.length) {
+    if (!draft || !Array.isArray(draft.items) || !draft.items.length) {
       this.log(`会话 …${sessionId.slice(-8)} 这一轮没有交卷内容，不发`)
       return
     }
@@ -71,10 +71,13 @@ export class Outbound {
 
       // 模型出站消息的相关信息没填就复用入站消息的信息
     const archiveId = String(origin.archiveId || '')
-    const messages = draft.replies.map((r, index) => ({
+    const messages = draft.items.map((r, index) => ({
+      // 发到哪：模型可以改（比如主动找别人），没填就沿用这条消息来的会话
       chatType: r.chatType || origin.chatType || '',
       chatId: r.chatId || origin.chatId || '',
-      text: r.text,
+      // 走哪个渠道、参数是什么：原样传给 cat，由它按 channel 解包
+      channel: r.channel || '',
+      args: r.args || {},
       index,
     }))
 
@@ -108,7 +111,8 @@ export class Outbound {
         messages: messages.map((m) => ({
           chatType: m.chatType,
           chatId: m.chatId,
-          text: m.text,
+          channel: m.channel,
+          args: m.args,
         })),
       })
 

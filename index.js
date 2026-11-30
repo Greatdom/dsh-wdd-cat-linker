@@ -103,17 +103,73 @@ export function apply(ctx, config) {
   }
 
   // ── 三个业务件 ────────────────────────────────────────────
-  const heartbeat = new Heartbeat({ bridge, finder, logger, store, log })
-  const inbound = new Inbound({ bridge, finder, cache, log })
+  /**
+   * sessionId → 那个会话的 setSystemPrompt。每轮刷新系统提示词走这张表。
+   * <p>键存两种写法（带/不带 session- 前缀）：cat 给的 sessionId 和 DSH 内部的
+   * agent.session.id 不一定同一种形态，只存一种会查不到。
+   */
+  const systemPromptSetters = new Map()
+
+  /** 已接管过无状态上下文的会话 id（去重计数用）。 */
+  const attachedSessions = new Set()
+
+  /** 一个会话 id 的所有可能写法。 */
+  const sessionIdForms = (raw) => {
+    const s = String(raw == null ? '' : raw).trim()
+    if (!s) return []
+    return s.startsWith('session-') ? [s, s.slice('session-'.length)] : [s, 'session-' + s]
+  }
+
+  const setSystemPrompt = (sessionId, prompt) => {
+    for (const id of sessionIdForms(sessionId)) {
+      const setter = systemPromptSetters.get(id)
+      if (typeof setter === 'function') {
+        setter(prompt)
+        log(`系统提示词已注入：会话 …${String(sessionId).slice(-8)}，${String(prompt).length} 字`)
+        return
+      }
+    }
+    // 查不到就要看得见：不然「提示词没注入」永远查不出原因
+    log(`系统提示词没注入：会话 …${String(sessionId).slice(-8)} 没被接管过`
+      + `（已接管 ${attachedSessions.size} 个会话：${[...attachedSessions].map((s) => s.slice(-8)).join(',')}）`)
+  }
+
+  const heartbeat = new Heartbeat({ bridge, finder, logger, store, cache, log })
+  const inbound = new Inbound({ bridge, finder, cache, setSystemPrompt, log })
   const outbound = new Outbound({ bridge, cache, log })
 
   // ── 交卷工具 ──────────────────────────────────────────────
-  if (ctx.tools && typeof ctx.tools.register === 'function') {
-    ctx.tools.register(createSubmitRepliesTool({
+  //
+  // 工具的 schema 由能力表生成，所以必须等第一次心跳把能力表带回来再注册 ——
+  // 早注册会固化成兜底 schema，模型就交不了记忆条目了。
+  //
+  // 两件事必须在这里防住：
+  //   ① 服务只在激活时取得到 —— 插件卸载后 ctx 失效，再去读 ctx.tools 会抛
+  //      "cannot get required service in inactive context"。所以只在激活期间取一次存着。
+  //   ② 注册由异步心跳回调触发，可能晚于卸载 —— 用 disposed 短路。
+  const tools = (() => {
+    try {
+      return ctx.tools || null
+    } catch {
+      return null
+    }
+  })()
+  let disposed = false
+  let toolRegistered = false
+  const registerSubmitTool = () => {
+    if (disposed || toolRegistered) return
+    if (!tools || typeof tools.register !== 'function') return
+    if (!cache.getCapabilities().length) return
+    toolRegistered = true
+    tools.register(createSubmitRepliesTool({
       onSubmit: (draft) => outbound.submit(draft),
+      getCapabilities: () => cache.getCapabilities(),
       log,
     }))
-  } else {
+    log(`交卷工具已注册（${cache.getCapabilities().length} 条能力）`)
+  }
+
+  if (!tools || typeof tools.register !== 'function') {
     log('宿主没提供 tools 服务 —— 模型无法交卷，出站不可用')
   }
 
@@ -121,8 +177,29 @@ export function apply(ctx, config) {
   blockScheduleTools(ctx, cache, log)
 
   // ── 无状态上下文 ──────────────
+  //
+  // 接管时挂上的是「可刷新」的系统提示词：settings.systemPrompt 只是初值，
+  // 之后每收到一条消息，deliver.js 就通过 setSystemPrompt(sessionId, text) 换一次。
+  const attach = (agent) => {
+    if (disposed) return ''
+    const returned = takeOverSession(agent.ctx, {
+      systemPrompt: settings.systemPrompt,
+      cache,
+      log,
+    })
+    const sessionId = String((agent.session?.id) || agent.sessionId || '')
+    if (sessionId && returned && typeof returned.setSystemPrompt === 'function') {
+      // 两种写法都登记，cat 给过来的 id 是哪种形态都能命中
+      for (const id of sessionIdForms(sessionId)) {
+        systemPromptSetters.set(id, returned.setSystemPrompt)
+      }
+      attachedSessions.add(sessionId)
+    }
+    return sessionId
+  }
+
   ctx.on('agent/created', ({ agent }) => {
-    if (!settings.enabled) return
+    if (disposed || !settings.enabled) return
     if (!agent) {
       log('agent/created 没带 agent')
       return
@@ -132,12 +209,8 @@ export function apply(ctx, config) {
       return
     }
     try {
-      takeOverSession(agent.ctx, {
-        systemPrompt: settings.systemPrompt,
-        cache,
-        log,
-      })
-      log(`接管会话 …${String(agent.session?.id || '').slice(-8)} 的无状态上下文`)
+      const sessionId = attach(agent)
+      log(`接管会话 …${sessionId.slice(-8)} 的无状态上下文`)
     } catch (error) {
       log('接管无状态上下文失败：' + String((error && error.message) || error))
     }
@@ -151,11 +224,7 @@ export function apply(ctx, config) {
       for (const agent of agents.list() || []) {
         if (!agent || !agent.ctx) continue
         try {
-          takeOverSession(agent.ctx, {
-            systemPrompt: settings.systemPrompt,
-            cache,
-            log,
-          })
+          attach(agent)
           resumed++
         } catch (error) {
           log('补接管失败：' + String((error && error.message) || error))
@@ -170,7 +239,7 @@ export function apply(ctx, config) {
   // ── 出站 ────────────────────────────────────
   ctx.effect(() => {
     const dispose = ctx.on('session/event', (session, event) => {
-      if (!settings.enabled) return
+      if (disposed || !settings.enabled) return
       try {
         outbound.handleSessionEvent(session, event)
       } catch (error) {
@@ -193,14 +262,16 @@ export function apply(ctx, config) {
     return
   }
   ctx.interval(() => {
-    if (!settings.enabled) return
+    if (disposed || !settings.enabled) return
     void heartbeat.tick().then(() => {
+      if (disposed) return
       inbound.setSessionIds([...heartbeat.sessions.keys()])
+      registerSubmitTool()
     })
   }, settings.heartbeatIntervalMs)
   // ── 入站 ────────────────────────────────────────────────
   ctx.interval(() => {
-    if (!settings.enabled) return
+    if (disposed || !settings.enabled) return
     void inbound.tick()
   }, settings.inboundIntervalMs)
 
@@ -208,7 +279,7 @@ export function apply(ctx, config) {
   // 推失败的回复留在出站池里，过了 outboundFailTtlMs 就丢掉。
   // 每次现读设置：store.get() 已按 SPEC 校正，改 ttl 立即生效，扫描频率与它无关。
   ctx.interval(() => {
-    if (!settings.enabled) return
+    if (disposed || !settings.enabled) return
     try {
       outbound.sweepFailed(store.get('outboundFailTtlMs'))
     } catch (error) {
@@ -218,18 +289,23 @@ export function apply(ctx, config) {
 
   // ── 卸载清理 ──────────────────────────────────────────────
   ctx.effect(() => () => {
+    disposed = true
     heartbeat.dispose()
     inbound.dispose()
     outbound.dispose()
+    systemPromptSetters.clear()
   }, 'dsh-wdd-cat-linker: 卸载清理')
 
   // ── 启动：立刻报一次心跳 ──────────────────────────────────
+  // 心跳是异步的，卸载可能发生在它回来之前 —— 每个 await 之后都要复查。
   void (async () => {
     if (!settings.enabled) {
       log('总开关是关的，不发心跳也不取消息')
       return
     }
     await heartbeat.tick()
+    if (disposed) return
     inbound.setSessionIds([...heartbeat.sessions.keys()])
+    registerSubmitTool()
   })()
 }

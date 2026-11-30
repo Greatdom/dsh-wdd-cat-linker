@@ -19,6 +19,18 @@ export class MessageCache {
     this.pending = new Map()
     /** 已交卷、等推回 cat 的回复：sessionId → 整轮（一轮一条，跟着一轮一个 ack） */
     this.outbound = new Map()
+    /** 心跳带回来的渠道能力表；交卷工具按它生成定义，提示词按它渲染能力段 */
+    this.capabilities = []
+  }
+
+  /** 心跳回包里的能力表整体替换。 */
+  setCapabilities(list) {
+    this.capabilities = Array.isArray(list) ? list : []
+  }
+
+  /** 当前能力表。 */
+  getCapabilities() {
+    return this.capabilities
   }
 
   // ── 入站池 ──────────────────────────────────────────────

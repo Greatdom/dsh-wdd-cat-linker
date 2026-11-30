@@ -19,12 +19,15 @@ export class Inbound {
    * @param {import('../linker/bridge.js').Bridge} deps.bridge
    * @param {import('../common/session_finder.js').SessionFinder} deps.finder
    * @param {import('../common/message_cache.js').MessageCache} deps.cache
+   * @param {(sessionId: string, systemPrompt: string) => void} deps.setSystemPrompt
+   *   换掉某个会话本次要用的系统提示词
    * @param {(text: string, meta?: object) => void} deps.log
    */
-  constructor({ bridge, finder, cache, log }) {
+  constructor({ bridge, finder, cache, setSystemPrompt, log }) {
     this.bridge = bridge
     this.finder = finder
     this.cache = cache
+    this.setSystemPrompt = setSystemPrompt
     this.log = log
     /** 正在跑的一轮（single-flight，防止同一批消息被投两次）。 */
     this.running = null
@@ -33,7 +36,7 @@ export class Inbound {
     this.sessionIds = []
 
     /** deliver 需要的那几样，构造一次复用。 */
-    this.deliverDeps = { finder, cache, log }
+    this.deliverDeps = { finder, cache, log, setSystemPrompt: this.setSystemPrompt }
   }
 
   /** 让 inbound 知道当前该向哪些会话取。心跳那边算出来就传进来。 */
@@ -66,8 +69,9 @@ export class Inbound {
 
     const body = await this.bridge.get(API.get(idle))
 
-    const messages = Array.isArray(body && body.data && body.data.messages)
-      ? body.data.messages
+    // cat 的 /api/inbound_message/get 返回 { code, message, data: { items: [...] } }
+    const messages = Array.isArray(body && body.data && body.data.items)
+      ? body.data.items
       : []
     if (!messages.length) return
 

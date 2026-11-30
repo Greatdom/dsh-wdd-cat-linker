@@ -12,13 +12,15 @@ export class Heartbeat {
    * @param {import('../common/session_finder.js').SessionFinder} deps.finder
    * @param {import('../common/logger.js').LinkerLogger} [deps.logger] 日志缓冲
    * @param {{ get: (key: string) => any }} [deps.store] 本地配置；每轮现读，设置页改完下一跳生效
+   * @param {import('../common/message_cache.js').MessageCache} [deps.cache] 用来存回包里的能力表
    * @param {(text: string, meta?: object) => void} deps.log
    */
-  constructor({ bridge, finder, logger, store, log }) {
+  constructor({ bridge, finder, logger, store, cache, log }) {
     this.bridge = bridge
     this.finder = finder
     this.logger = logger || null
     this.store = store || null
+    this.cache = cache || null
     this.log = log
     /** 正在跑的一轮（single-flight）。 */
     this.running = null
@@ -58,8 +60,9 @@ export class Heartbeat {
       body.logs = logs
     }
 
+    let reply
     try {
-      await this.bridge.post(API.heartbeat, body)
+      reply = await this.bridge.post(API.heartbeat, body)
     } catch (error) {
       if (!this.failed) {
         this.log('心跳上报失败（中转站没起来？）：' + String((error && error.message) || error))
@@ -69,10 +72,17 @@ export class Heartbeat {
     }
     this.failed = false
 
+    // 回包里带的能力表整体替换：交卷工具的 schema 和提示词的能力段都读它
+    const capabilities = reply && reply.data && reply.data.capabilities
+    if (Array.isArray(capabilities) && this.cache) {
+      this.cache.setCapabilities(capabilities)
+    }
+
     const key = [...this.sessions.keys()].join(',')
     if (key !== this.lastReported) {
       this.lastReported = key
-      this.log(`心跳：报上 ${this.sessions.size} 个可用会话`)
+      this.log(`心跳：报上 ${this.sessions.size} 个可用会话`
+        + (Array.isArray(capabilities) ? `，带回 ${capabilities.length} 条能力` : ''))
     }
   }
 

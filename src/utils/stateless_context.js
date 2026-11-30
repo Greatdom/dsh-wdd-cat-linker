@@ -54,19 +54,32 @@ function wipeHistory(session, anchor, log) {
 }
 
 /**
- * 接管一个会话：固定 system 段落 + 每轮抹历史。
+ * 接管一个会话：可刷新的 system 段落 + 每轮抹历史。
  *
  * @param {object} agentCtx agent 自己的 cordis 上下文
  * @param {object} options
- * @param {string} options.systemPrompt 这个存档的人设
+ * @param {string} options.systemPrompt 这个存档的人设；只是初值，之后由 setSystemPrompt 逐轮刷新
  * @param {import('../common/message_cache.js').MessageCache} options.cache 消息池，用来判定「本轮是不是外部消息触发的」
  * @param {(text: string) => void} options.log
+ * @returns {{ setSystemPrompt: (text: string) => void }} 刷新系统提示词的入口
  */
 export function takeOverSession(agentCtx, { systemPrompt, cache, log }) {
   /** 已处理过的提示词 id，防止多步调用重复抹除。 */
   const wiped = new Set()
   /** 等落盘的提示词：id → anchor。pre-step 登记，session/event 认领。 */
   const pending = new Map()
+  /**
+   * 本轮的系统提示词。
+   * <p>不是注册时定死的：deliver.js 每收到一条消息就换一次，
+   * 所以回调里读的是这个变量，不能把 systemPrompt 参数闭包进去。
+   */
+  let currentSystemPrompt = systemPrompt
+
+  /** 换掉系统提示词。下一轮 assemble 就会用新的。 */
+  const setSystemPrompt = (text) => {
+    if (typeof text !== 'string') return
+    currentSystemPrompt = text
+  }
 
   // 装载自检：这几个事件挂上了不代表会触发，所以要能看到它确实进来了
   log('无状态上下文已装载（agent/pre-step 等事件已注册）')
@@ -96,6 +109,10 @@ export function takeOverSession(agentCtx, { systemPrompt, cache, log }) {
   })
 
   // ① system：complete 段落，它会成为模型实际收到的唯一 prompt
+  //
+  // 只有真的有人设时才注册。settings.systemPrompt 默认是空串，
+  // 这时候注册一个 complete 段落等于主动把 DSH 自带提示词抹掉——
+  // 在注入还没生效前，模型就什么系统提示词都没有了。
   if (systemPrompt) {
     agentCtx.systemPrompt?.section?.({
       name: 'cat-linker:persona',
@@ -104,20 +121,26 @@ export function takeOverSession(agentCtx, { systemPrompt, cache, log }) {
       interpolate: false,
       text: systemPrompt,
     })
+    log(`注册了初始人设（${systemPrompt.length} 字）`)
+  } else {
+    log('没有人设，先不注册 complete 段落（保住 DSH 自带提示词，等注入时再换）')
   }
 
   // ② system 的日志一致性：complete 只改「发出去的」，日志里记的是原始渲染结果。
   //    在 waterfall 里把 sections 也换掉，落盘和实际请求才是同一份东西。
-  if (systemPrompt) {
-    agentCtx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-      const result = await next()
-      return {
-        ...result,
-        sections: [{ name: 'cat-linker:persona', text: systemPrompt, interpolate: false }],
-        contexts: [],
-      }
-    })
-  }
+  //    每次 assemble 现读 currentSystemPrompt —— 这一轮注入的提示词才进得去。
+  agentCtx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+    const result = await next()
+    // 排障用：看清这一轮拿到的到底是什么
+    log(`assemble 进来：原始 ${Array.isArray(result && result.sections) ? result.sections.length : '?'} 段，`
+      + `当前提示词 ${currentSystemPrompt ? currentSystemPrompt.length + ' 字' : '空'}`)
+    if (!currentSystemPrompt) return result
+    return {
+      ...result,
+      sections: [{ name: 'cat-linker:persona', text: currentSystemPrompt, interpolate: false }],
+      contexts: [],
+    }
+  })
 
   // ③ user + 历史：接管这一步
   agentCtx.on('agent/pre-step', async (payload, next) => {
@@ -180,4 +203,6 @@ export function takeOverSession(agentCtx, { systemPrompt, cache, log }) {
       startsRequestSeries: true,
     }
   })
+
+  return { setSystemPrompt }
 }

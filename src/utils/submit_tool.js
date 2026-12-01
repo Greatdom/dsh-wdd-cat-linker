@@ -22,9 +22,9 @@ function describeArgs(capability) {
     const type = value && value.type ? String(value.type) : ''
     const note = []
     if (type) note.push(type)
-    if (value && Array.isArray(value.enum)) note.push(`枚举 ${value.enum.join('/')}`)
+    if (value && Array.isArray(value.enum)) note.push(`取值 ${value.enum.join(' / ')}`)
     if (required.includes(key)) note.push('必填')
-    const head = note.length ? `${key}(${note.join('，')})` : key
+    const head = note.length ? `${key}（${note.join('，')}）` : key
     const desc = value && typeof value.description === 'string'
       ? `：${value.description}`
       : ''
@@ -53,7 +53,7 @@ function buildItemsSchema(usable) {
 
   const hints = usable.length
     ? usable.map((c) => `· ${channelOf(c)} — args: ${describeArgs(c) || '见能力说明'}`)
-    : ['· EXTERNAL_QQ — args: text(你要说的话)']
+    : ['· EXTERNAL_QQ — args: text（你要说的话）']
 
   return {
     type: 'object',
@@ -63,13 +63,14 @@ function buildItemsSchema(usable) {
         type: 'string',
         enum: channels,
         required: true,
-        description: `这一项交给哪个渠道，各渠道的 args 字段如下：\n${hints.join('\n')}`,
+        description: `这一项交给哪个渠道。各渠道的 args 字段如下：\n${hints.join('\n')}`,
       },
       args: {
         type: 'object',
         additionalProperties: true,
         required: true,
-        description: '这一项的内容，字段按 channel 取上面的清单。',
+        description: '这一项的内容，必须是对象。字段按 channel 取 channel 说明里的清单，'
+          + '例如 args 写成 {"text": "在呢"} 这种形状，别写成字符串。',
       },
     },
   }
